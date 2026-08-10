@@ -1,0 +1,434 @@
+// Invigil — database schema (P0-04)
+//
+// Conventions (§4):
+//  - every instant is `timestamptz`, stored in UTC
+//  - forward-only migrations; every migration reversible in staging first
+//  - `session_events` is range-partitioned by month — see the hand-written
+//    section of migrations/.../migration.sql, which Prisma cannot express
+//
+// Volume note: the high-frequency edit-delta stream never lands here. It is
+// gzipped into the session's MinIO object (P3-13). Only violation-class,
+// lifecycle and progress events become rows.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["relationJoins"]
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Identity & access
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  ADMIN
+  TEACHER
+  INVIGILATOR
+  STUDENT
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  /// Always stored lower-cased; the protocol's LoginRequest normalises it.
+  email        String   @unique
+  name         String
+  role         Role
+  rollNumber   String?  @map("roll_number")
+  passwordHash String   @map("password_hash")
+  disabled     Boolean  @default(false)
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt    DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  refreshTokens  RefreshToken[]
+  ownedCourses   Course[]        @relation("CourseOwner")
+  enrolments     Enrolment[]
+  sessions       ExamSession[]
+  auditEntries   AuditLog[]      @relation("AuditActor")
+
+  @@index([role])
+  @@map("users")
+}
+
+model RefreshToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  /// SHA-256 of the token. The raw token is never stored.
+  tokenHash String    @unique @map("token_hash")
+  /// Rotation family: reuse of a revoked token revokes the whole family.
+  family    String    @db.Uuid
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz(3)
+  revokedAt DateTime? @map("revoked_at") @db.Timestamptz(3)
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  userAgent String?   @map("user_agent")
+  ip        String?
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([family])
+  @@map("refresh_tokens")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Courses & enrolment
+// ─────────────────────────────────────────────────────────────────────────────
+
+model Course {
+  id        String   @id @default(uuid()) @db.Uuid
+  code      String
+  title     String
+  term      String
+  ownerId   String   @map("owner_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  owner      User        @relation("CourseOwner", fields: [ownerId], references: [id])
+  enrolments Enrolment[]
+  exams      Exam[]
+
+  @@unique([code, term])
+  @@map("courses")
+}
+
+model Enrolment {
+  id        String   @id @default(uuid()) @db.Uuid
+  courseId  String   @map("course_id") @db.Uuid
+  userId    String   @map("user_id") @db.Uuid
+  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([courseId, userId])
+  @@index([userId])
+  @@map("enrolments")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Exam authoring
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum ExamState {
+  DRAFT
+  PUBLISHED
+  RUNNING
+  CLOSED
+}
+
+enum ResultVisibility {
+  HIDDEN
+  SCORE_ONLY
+  SAMPLE_CASES
+  FULL
+}
+
+enum Language {
+  c
+  cpp
+  python
+  java
+}
+
+enum Difficulty {
+  EASY
+  MEDIUM
+  HARD
+}
+
+model Exam {
+  id               String           @id @default(uuid()) @db.Uuid
+  courseId         String           @map("course_id") @db.Uuid
+  title            String
+  state            ExamState        @default(DRAFT)
+  opensAt          DateTime         @map("opens_at") @db.Timestamptz(3)
+  closesAt         DateTime         @map("closes_at") @db.Timestamptz(3)
+  durationMinutes  Int              @map("duration_minutes")
+  allowedLanguages Language[]       @map("allowed_languages")
+  resultVisibility ResultVisibility @default(HIDDEN) @map("result_visibility")
+  /// LockdownPolicy from @invigil/protocol, validated by Zod on write.
+  lockdownPolicy   Json             @map("lockdown_policy")
+  publishedAt      DateTime?        @map("published_at") @db.Timestamptz(3)
+  createdAt        DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime         @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  course   Course        @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  problems Problem[]
+  sessions ExamSession[]
+
+  @@index([courseId, state])
+  @@map("exams")
+}
+
+model Problem {
+  id                String     @id @default(uuid()) @db.Uuid
+  examId            String     @map("exam_id") @db.Uuid
+  index             Int
+  title             String
+  statementMarkdown String     @map("statement_markdown")
+  difficulty        Difficulty @default(MEDIUM)
+  maxScore          Decimal    @default(100) @map("max_score") @db.Decimal(10, 2)
+  comparison        String     @default("trim_trailing")
+  epsilon           Float      @default(0.000001)
+  /// Record<Language, ResourceLimits>
+  limits            Json
+  /// Record<Language, string>
+  starterCode       Json       @map("starter_code")
+  /// Bumped whenever the test set changes; part of the execution cache key.
+  testsetVersion    Int        @default(0) @map("testset_version")
+  createdAt         DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt         DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  exam                Exam                @relation(fields: [examId], references: [id], onDelete: Cascade)
+  testCases           TestCase[]
+  referenceSolutions  ReferenceSolution[]
+  drafts              Draft[]
+  submissions         Submission[]
+  executions          Execution[]
+
+  @@unique([examId, index])
+  @@map("problems")
+}
+
+/// The teacher's known-good solution. P2-04 refuses to save test cases this
+/// fails, and P2-05 refuses to publish an exam whose reference does not pass.
+model ReferenceSolution {
+  id           String    @id @default(uuid()) @db.Uuid
+  problemId    String    @map("problem_id") @db.Uuid
+  language     Language
+  source       String
+  lastVerdict  String?   @map("last_verdict")
+  lastVerified DateTime? @map("last_verified") @db.Timestamptz(3)
+
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([problemId, language])
+  @@map("reference_solutions")
+}
+
+model TestCase {
+  id                  String  @id @default(uuid()) @db.Uuid
+  problemId           String  @map("problem_id") @db.Uuid
+  index               Int
+  isSample            Boolean @default(false) @map("is_sample")
+  points              Decimal @default(0) @db.Decimal(10, 2)
+  /// MinIO object keys in the invigil-testdata bucket.
+  inputKey            String  @map("input_key")
+  expectedOutputKey   String  @map("expected_output_key")
+  inputBytes          Int     @map("input_bytes")
+  expectedOutputBytes Int     @map("expected_output_bytes")
+  inputSha256         String  @map("input_sha256")
+
+  problem Problem @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([problemId, index])
+  @@index([problemId, isSample])
+  @@map("test_cases")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Sitting an exam
+// ─────────────────────────────────────────────────────────────────────────────
+
+enum SessionState {
+  CREATED
+  PREFLIGHT_PASSED
+  ACTIVE
+  FROZEN
+  SUBMITTED
+  EXPIRED
+  REVOKED
+}
+
+model ExamSession {
+  id               String       @id @default(uuid()) @db.Uuid
+  examId           String       @map("exam_id") @db.Uuid
+  studentId        String       @map("student_id") @db.Uuid
+  state            SessionState @default(CREATED)
+  /// Written exactly once, inside a SELECT … FOR UPDATE transaction (P2-06).
+  startedAt        DateTime?    @map("started_at") @db.Timestamptz(3)
+  /// started_at + duration + audited extensions. The only deadline that counts.
+  endsAt           DateTime?    @map("ends_at") @db.Timestamptz(3)
+  submittedAt      DateTime?    @map("submitted_at") @db.Timestamptz(3)
+  extensionMinutes Int          @default(0) @map("extension_minutes")
+  currentProblemId String?      @map("current_problem_id") @db.Uuid
+  warningsIssued   Int          @default(0) @map("warnings_issued")
+
+  /// CapabilityProfile captured at pre-flight (P3-08).
+  capabilities     Json?
+  /// PreflightCheck[] as submitted with the start request.
+  preflightChecks  Json?        @map("preflight_checks")
+  consentVersion   String?      @map("consent_version")
+
+  /// Hash-chain head at close, and its signature (P3-14).
+  headHash         String?      @map("head_hash")
+  headSignature    String?      @map("head_signature")
+  chainVerified    Boolean?     @map("chain_verified")
+  /// MinIO object key for the compressed event blob.
+  blobKey          String?      @map("blob_key")
+  lastBatchSeq     Int?         @map("last_batch_seq")
+
+  /// SessionActivityReport (§2.2), written by the P4-05 extraction job.
+  integrityReport  Json?        @map("integrity_report")
+  integrityIndex   Int?         @map("integrity_index")
+  analysisVersion  Int?         @map("analysis_version")
+  analysedAt       DateTime?    @map("analysed_at") @db.Timestamptz(3)
+
+  totalScore       Decimal      @default(0) @map("total_score") @db.Decimal(10, 2)
+  createdAt        DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt        DateTime     @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  exam        Exam         @relation(fields: [examId], references: [id], onDelete: Cascade)
+  student     User         @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  drafts      Draft[]
+  submissions Submission[]
+  executions  Execution[]
+  batches     EventBatchRecord[]
+
+  @@unique([examId, studentId])
+  @@index([examId, state])
+  @@index([state, endsAt])
+  @@map("exam_sessions")
+}
+
+model Draft {
+  id        String   @id @default(uuid()) @db.Uuid
+  sessionId String   @map("session_id") @db.Uuid
+  problemId String   @map("problem_id") @db.Uuid
+  language  Language
+  source    String
+  version   Int      @default(0)
+  updatedAt DateTime @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  session ExamSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  problem Problem     @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@unique([sessionId, problemId])
+  @@map("drafts")
+}
+
+model Submission {
+  id          String    @id @default(uuid()) @db.Uuid
+  sessionId   String    @map("session_id") @db.Uuid
+  problemId   String    @map("problem_id") @db.Uuid
+  language    Language
+  source      String
+  sourceSha256 String   @map("source_sha256")
+  verdict     String?
+  score       Decimal   @default(0) @db.Decimal(10, 2)
+  maxScore    Decimal   @default(0) @map("max_score") @db.Decimal(10, 2)
+  casesPassed Int       @default(0) @map("cases_passed")
+  casesTotal  Int       @default(0) @map("cases_total")
+  isFinal     Boolean   @default(false) @map("is_final")
+  /// Full ExecutionResult, so a regrade can be checked against the original.
+  resultJson  Json?     @map("result_json")
+  submittedAt DateTime  @default(now()) @map("submitted_at") @db.Timestamptz(3)
+  gradedAt    DateTime? @map("graded_at") @db.Timestamptz(3)
+
+  /// Teacher override — always with a reason, always in the audit log.
+  overrideScore  Decimal? @map("override_score") @db.Decimal(10, 2)
+  overrideReason String?  @map("override_reason")
+  overrideById   String?  @map("override_by_id") @db.Uuid
+
+  session ExamSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  problem Problem     @relation(fields: [problemId], references: [id], onDelete: Cascade)
+
+  @@index([sessionId, problemId])
+  @@index([problemId, isFinal])
+  @@map("submissions")
+}
+
+model Execution {
+  id            String    @id @default(uuid()) @db.Uuid
+  sessionId     String?   @map("session_id") @db.Uuid
+  problemId     String?   @map("problem_id") @db.Uuid
+  mode          String
+  language      Language
+  sourceSha256  String    @map("source_sha256")
+  verdict       String?
+  casesPassed   Int       @default(0) @map("cases_passed")
+  casesTotal    Int       @default(0) @map("cases_total")
+  queuedMs      Int?      @map("queued_ms")
+  compileMs     Int?      @map("compile_ms")
+  totalWallMs   Int?      @map("total_wall_ms")
+  cached        Boolean   @default(false)
+  runnerName    String?   @map("runner_name")
+  resultJson    Json?     @map("result_json")
+  createdAt     DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  finishedAt    DateTime? @map("finished_at") @db.Timestamptz(3)
+
+  session ExamSession? @relation(fields: [sessionId], references: [id], onDelete: SetNull)
+  problem Problem?     @relation(fields: [problemId], references: [id], onDelete: SetNull)
+
+  @@index([sessionId, createdAt])
+  @@index([sourceSha256])
+  @@map("executions")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Provenance
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// One row per accepted batch: the audit trail of the hash chain itself.
+/// The batch contents live in MinIO, not here.
+model EventBatchRecord {
+  sessionId  String   @map("session_id") @db.Uuid
+  batchSeq   Int      @map("batch_seq")
+  prevHash   String?  @map("prev_hash")
+  hash       String
+  eventCount Int      @map("event_count")
+  deltaCount Int      @map("delta_count")
+  bytes      Int
+  objectKey  String   @map("object_key")
+  receivedAt DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  session ExamSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+
+  @@id([sessionId, batchSeq])
+  @@map("event_batches")
+}
+
+/// Violation-, lifecycle- and progress-class events only (see EVENT_CLASS in
+/// @invigil/protocol). Range-partitioned by month on `ts` — the partition key
+/// must be part of the primary key, hence the composite id.
+model SessionEvent {
+  sessionId String   @map("session_id") @db.Uuid
+  seq       Int
+  ts        DateTime @db.Timestamptz(3)
+  /// Milliseconds since session start — the report's x-axis.
+  tMs       Int      @map("t_ms")
+  type      String
+  class     String
+  batchSeq  Int      @map("batch_seq")
+  payload   Json
+
+  @@id([sessionId, seq, ts])
+  @@index([sessionId, ts])
+  @@index([type, ts])
+  @@map("session_events")
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Audit
+// ─────────────────────────────────────────────────────────────────────────────
+
+model AuditLog {
+  id         String   @id @default(uuid()) @db.Uuid
+  actorId    String?  @map("actor_id") @db.Uuid
+  action     String
+  targetType String   @map("target_type")
+  targetId   String?  @map("target_id")
+  /// Mandatory for every invigilator action and every grade override.
+  reason     String?
+  meta       Json?
+  ip         String?
+  at         DateTime @default(now()) @db.Timestamptz(3)
+
+  actor User? @relation("AuditActor", fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([targetType, targetId])
+  @@index([actorId, at])
+  @@map("audit_log")
+}
