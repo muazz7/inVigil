@@ -66,10 +66,7 @@ export class SessionsController {
   // ── drafts (P2-09) ────────────────────────────────────────────────────────
 
   @Get('sessions/:id/drafts')
-  async listDrafts(
-    @Param('id') id: string,
-    @CurrentUser() user: JwtClaims,
-  ): Promise<Draft[]> {
+  async listDrafts(@Param('id') id: string, @CurrentUser() user: JwtClaims): Promise<Draft[]> {
     await this.assertOwner(id, user);
     const rows = await this.prisma.draft.findMany({ where: { sessionId: id } });
     return rows.map((d) => ({
@@ -172,10 +169,7 @@ export class SessionsController {
   /** Final submit ends the session; the timer stops and the state is terminal. */
   @Post('sessions/:id/final-submit')
   @HttpCode(200)
-  async finalSubmit(
-    @Param('id') id: string,
-    @CurrentUser() user: JwtClaims,
-  ): Promise<SessionView> {
+  async finalSubmit(@Param('id') id: string, @CurrentUser() user: JwtClaims): Promise<SessionView> {
     await this.assertOwner(id, user);
     const session = await this.prisma.examSession.findUnique({ where: { id } });
     if (!session) throw new AppError(ErrorCode.NOT_FOUND);

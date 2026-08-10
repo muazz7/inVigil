@@ -73,6 +73,28 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       };
     }
 
+    // Fastify raises its own typed errors before a handler ever runs — an
+    // empty body with a JSON content-type, a payload over the body limit, a
+    // malformed JSON document. They carry the right status already; without
+    // this branch they fall through to INTERNAL and a client mistake gets
+    // reported as a server fault, which then pollutes error-rate alerting.
+    const fastifyError = asFastifyError(exception);
+    if (fastifyError) {
+      const code =
+        fastifyError.statusCode === 413
+          ? ErrorCode.EXEC_SOURCE_TOO_LARGE
+          : ErrorCode.VALIDATION_FAILED;
+      return {
+        status: fastifyError.statusCode,
+        body: {
+          code,
+          message: ERROR_MESSAGES[code],
+          details: { reason: fastifyError.message },
+          ...(requestId ? { requestId } : {}),
+        },
+      };
+    }
+
     if (exception instanceof HttpException) {
       const status = exception.getStatus();
       const code =
@@ -104,4 +126,25 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       },
     };
   }
+}
+
+/**
+ * A Fastify error carrying a client-side (4xx) status. Anything 5xx is a real
+ * server fault and is left to fall through to INTERNAL, stack and all.
+ */
+function asFastifyError(
+  exception: unknown,
+): { statusCode: number; message: string; code: string } | null {
+  if (typeof exception !== 'object' || exception === null) return null;
+  const candidate = exception as { statusCode?: unknown; code?: unknown; message?: unknown };
+
+  if (typeof candidate.code !== 'string' || !candidate.code.startsWith('FST_')) return null;
+  if (typeof candidate.statusCode !== 'number') return null;
+  if (candidate.statusCode < 400 || candidate.statusCode >= 500) return null;
+
+  return {
+    statusCode: candidate.statusCode,
+    message: typeof candidate.message === 'string' ? candidate.message : 'Malformed request',
+    code: candidate.code,
+  };
 }

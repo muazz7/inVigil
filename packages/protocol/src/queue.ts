@@ -7,8 +7,14 @@ import { ExecutionRequestSchema } from './judge';
  * they live here rather than in either app.
  */
 
-export const QUEUE_RUN = 'exec:run';
-export const QUEUE_SUBMIT = 'exec:submit';
+/**
+ * The development plan (P1-06) calls these `exec:run` and `exec:submit`, but
+ * BullMQ rejects a colon in a queue name — it uses `:` as its own Redis key
+ * separator, so the name would collide with its internal key structure. The
+ * hyphenated form is the same two queues with the same semantics.
+ */
+export const QUEUE_RUN = 'exec-run';
+export const QUEUE_SUBMIT = 'exec-submit';
 
 export type QueueName = typeof QUEUE_RUN | typeof QUEUE_SUBMIT;
 

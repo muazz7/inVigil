@@ -54,7 +54,11 @@ export class SessionsService {
    * Start the session. **Idempotent** — every subsequent call returns the same
    * `started_at`/`ends_at` that the first one wrote.
    */
-  async start(sessionId: string, studentId: string, body: StartSessionRequest): Promise<SessionView> {
+  async start(
+    sessionId: string,
+    studentId: string,
+    body: StartSessionRequest,
+  ): Promise<SessionView> {
     const blocking = body.preflight.checks.filter((c) => c.blocking && !c.passed);
     if (blocking.length > 0) {
       throw new AppError(ErrorCode.PREFLIGHT_REQUIRED, {
@@ -65,7 +69,13 @@ export class SessionsService {
     await this.prisma.$transaction(async (tx) => {
       // SELECT … FOR UPDATE: two tabs pressing Start at once serialise here.
       const rows = await tx.$queryRaw<
-        { id: string; started_at: Date | null; state: string; student_id: string; exam_id: string }[]
+        {
+          id: string;
+          started_at: Date | null;
+          state: string;
+          student_id: string;
+          exam_id: string;
+        }[]
       >`SELECT id, started_at, state, student_id, exam_id
           FROM exam_sessions
          WHERE id = ${sessionId}::uuid

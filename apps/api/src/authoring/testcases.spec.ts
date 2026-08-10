@@ -1,6 +1,21 @@
 import AdmZip from 'adm-zip';
 import { describe, expect, it } from 'vitest';
+import { AppError } from '../common/app-error';
 import { TestCasesService } from './testcases.service';
+
+/**
+ * `AppError.message` is deliberately the bland, student-safe copy; the useful
+ * diagnostic for the teacher lives in `details.reason`. Assert on that.
+ */
+function reasonFor(fn: () => unknown): string {
+  try {
+    fn();
+  } catch (err) {
+    if (err instanceof AppError) return String(err.details?.reason ?? '');
+    throw err;
+  }
+  throw new Error('expected the call to throw, but it did not');
+}
 
 /**
  * P2-04's parser is the thing that meets a real lecturer's messy archive.
@@ -26,9 +41,7 @@ describe('archive parsing', () => {
   });
 
   it('reads input01.txt / output01.txt pairs', () => {
-    const cases = service.parseArchive(
-      zip({ 'input01.txt': 'a\n', 'output01.txt': 'b\n' }),
-    );
+    const cases = service.parseArchive(zip({ 'input01.txt': 'a\n', 'output01.txt': 'b\n' }));
     expect(cases).toHaveLength(1);
     expect(cases[0]?.expectedOutput).toBe('b\n');
   });
@@ -48,9 +61,7 @@ describe('archive parsing', () => {
   });
 
   it('looks inside a wrapping directory', () => {
-    const cases = service.parseArchive(
-      zip({ 'cases/01.in': 'x', 'cases/01.out': 'y' }),
-    );
+    const cases = service.parseArchive(zip({ 'cases/01.in': 'x', 'cases/01.out': 'y' }));
     expect(cases).toHaveLength(1);
   });
 
@@ -62,27 +73,36 @@ describe('archive parsing', () => {
   });
 
   it('rejects an input with no matching output', () => {
-    expect(() => service.parseArchive(zip({ '01.in': 'x', '02.out': 'y' }))).toThrow(
+    expect(reasonFor(() => service.parseArchive(zip({ '01.in': 'x', '02.out': 'y' })))).toMatch(
       /no matching expected output/,
     );
   });
 
   it('rejects an output with no matching input', () => {
-    expect(() => service.parseArchive(zip({ '01.in': 'x', '01.out': 'y', '02.out': 'z' }))).toThrow(
-      /no input/,
-    );
+    expect(
+      reasonFor(() => service.parseArchive(zip({ '01.in': 'x', '01.out': 'y', '02.out': 'z' }))),
+    ).toMatch(/no input/);
   });
 
   it('rejects an archive with no recognisable pairs', () => {
-    expect(() => service.parseArchive(zip({ 'readme.md': 'hello' }))).toThrow(
+    expect(reasonFor(() => service.parseArchive(zip({ 'readme.md': 'hello' })))).toMatch(
       /no input\/output pairs found/,
     );
   });
 
   it('rejects a file that is not a zip', () => {
-    expect(() => service.parseArchive(Buffer.from('not a zip', 'utf8'))).toThrow(
+    expect(reasonFor(() => service.parseArchive(Buffer.from('not a zip', 'utf8')))).toMatch(
       /not a readable zip/,
     );
+  });
+
+  it('keeps the student-facing message free of parser detail', () => {
+    try {
+      service.parseArchive(Buffer.from('not a zip', 'utf8'));
+    } catch (err) {
+      expect((err as AppError).message).toBe('The test-case archive could not be read.');
+      expect((err as AppError).code).toBe('TESTCASE_PARSE_FAILED');
+    }
   });
 
   it('preserves exact bytes, including trailing newlines', () => {

@@ -41,14 +41,25 @@ const IS_WINDOWS = process.platform === 'win32';
 const EXE = IS_WINDOWS ? 'main.exe' : 'main';
 
 const SPECS: Record<Language, LanguageSpec> = {
+  // Language standards here are deliberately conservative. This runner uses
+  // whatever compiler is on the developer's machine, which may be years older
+  // than the GCC 13 pinned in the production images — the MinGW builds many
+  // Windows developers have reject `-std=c17` outright. The sandbox and Judge0
+  // runners use the pinned toolchain, so students always get the real standard.
   c: {
     sourceName: 'main.c',
-    compile: (dir, src) => ({ command: 'gcc', args: [src, '-O2', '-std=c17', '-o', join(dir, EXE), '-lm'] }),
+    compile: (dir, src) => ({
+      command: 'gcc',
+      args: [src, '-O2', '-std=c11', '-o', join(dir, EXE), '-lm'],
+    }),
     run: (dir) => ({ command: join(dir, EXE), args: [] }),
   },
   cpp: {
     sourceName: 'main.cpp',
-    compile: (dir, src) => ({ command: 'g++', args: [src, '-O2', '-std=c++17', '-o', join(dir, EXE)] }),
+    compile: (dir, src) => ({
+      command: 'g++',
+      args: [src, '-O2', '-std=c++14', '-o', join(dir, EXE)],
+    }),
     run: (dir) => ({ command: join(dir, EXE), args: [] }),
   },
   python: {
@@ -127,10 +138,12 @@ export class LocalRunner implements Runner {
           verdict = 'OLE';
         } else if (out.exitCode !== 0) {
           verdict = 'RE';
-        } else if (outputMatches(capped.text, testCase.expectedOutput, {
-          mode: req.comparison,
-          epsilon: req.epsilon,
-        })) {
+        } else if (
+          outputMatches(capped.text, testCase.expectedOutput, {
+            mode: req.comparison,
+            epsilon: req.epsilon,
+          })
+        ) {
           verdict = 'AC';
         } else {
           verdict = 'WA';

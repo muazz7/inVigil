@@ -15,8 +15,13 @@ import {
 } from '@invigil/protocol';
 import { AppError } from '../common/app-error';
 import { PrismaService } from '../prisma/prisma.service';
-import type { ExamSummaryDto, ProblemSummaryDto } from './authoring.dto';
-import { toExamSummary, toProblemSummary } from './authoring.mapper';
+import type {
+  ExamDetailDto,
+  ExamSummaryDto,
+  ProblemDetailDto,
+  ProblemSummaryDto,
+} from './authoring.dto';
+import { toExamDetail, toExamSummary, toProblemDetail, toProblemSummary } from './authoring.mapper';
 
 /**
  * Exam and problem authoring (P2-02, P2-03) and the publish gate (P2-05).
@@ -71,8 +76,7 @@ export class ExamsService {
 
     const nextIndex = exam.problems.reduce((max, p) => Math.max(max, p.index + 1), 0);
     const limits =
-      input.limits ??
-      Object.fromEntries(exam.allowedLanguages.map((l) => [l, DEFAULT_LIMITS[l]]));
+      input.limits ?? Object.fromEntries(exam.allowedLanguages.map((l) => [l, DEFAULT_LIMITS[l]]));
 
     const problem = await this.prisma.problem.create({
       data: {
@@ -88,6 +92,7 @@ export class ExamsService {
         starterCode: (input.starterCode ?? {}) as object,
       },
     });
+    return toProblemSummary(problem);
   }
 
   /**
@@ -121,7 +126,9 @@ export class ExamsService {
       'each_problem_has_sample',
       `Every problem has at least ${MIN_SAMPLE_CASES} sample case`,
       exam.problems.length > 0 && withoutSample.length === 0,
-      withoutSample.length ? `Missing on: ${withoutSample.map((p) => p.title).join(', ')}` : undefined,
+      withoutSample.length
+        ? `Missing on: ${withoutSample.map((p) => p.title).join(', ')}`
+        : undefined,
     );
 
     const withoutHidden = exam.problems.filter(
@@ -169,7 +176,7 @@ export class ExamsService {
     return { canPublish: checks.every((c) => c.passed), checks };
   }
 
-  async transition(examId: string, to: ExamState, actorId: string) {
+  async transition(examId: string, to: ExamState, actorId: string): Promise<ExamSummaryDto> {
     const exam = await this.prisma.exam.findUnique({ where: { id: examId } });
     if (!exam) throw new AppError(ErrorCode.NOT_FOUND);
 
@@ -203,6 +210,74 @@ export class ExamsService {
       }),
     ]);
 
-    return updated;
+    return toExamSummary(updated);
+  }
+
+  /** Exams in a course, for the teacher console list. */
+  async listForCourse(courseId: string): Promise<ExamSummaryDto[]> {
+    const rows = await this.prisma.exam.findMany({
+      where: { courseId },
+      orderBy: { createdAt: 'desc' },
+      include: { _count: { select: { problems: true, sessions: true } } },
+    });
+    return rows.map(toExamSummary);
+  }
+
+  /** One exam with its problems, for the authoring screen. */
+  async detail(examId: string): Promise<ExamDetailDto> {
+    const exam = await this.prisma.exam.findUnique({
+      where: { id: examId },
+      include: {
+        problems: {
+          orderBy: { index: 'asc' },
+          include: {
+            _count: { select: { testCases: true } },
+            referenceSolutions: { select: { language: true, lastVerdict: true } },
+          },
+        },
+      },
+    });
+    if (!exam) throw new AppError(ErrorCode.NOT_FOUND);
+    return toExamDetail(exam);
+  }
+
+  async problemDetail(problemId: string): Promise<ProblemDetailDto> {
+    const problem = await this.prisma.problem.findUnique({
+      where: { id: problemId },
+      include: {
+        _count: { select: { testCases: true } },
+        referenceSolutions: { select: { language: true, lastVerdict: true } },
+      },
+    });
+    if (!problem) throw new AppError(ErrorCode.NOT_FOUND);
+    return toProblemDetail(problem);
+  }
+
+  /**
+   * Ownership check used by every authoring route. An ADMIN may touch any
+   * course; a TEACHER only their own. Without this, one lecturer could edit
+   * another's live exam.
+   */
+  async assertCanEditExam(examId: string, user: { sub: string; role: string }): Promise<void> {
+    if (user.role === 'ADMIN') return;
+    const exam = await this.prisma.exam.findUnique({
+      where: { id: examId },
+      select: { course: { select: { ownerId: true } } },
+    });
+    if (!exam) throw new AppError(ErrorCode.NOT_FOUND);
+    if (exam.course.ownerId !== user.sub) throw new AppError(ErrorCode.FORBIDDEN_ROLE);
+  }
+
+  async assertCanEditProblem(
+    problemId: string,
+    user: { sub: string; role: string },
+  ): Promise<void> {
+    if (user.role === 'ADMIN') return;
+    const problem = await this.prisma.problem.findUnique({
+      where: { id: problemId },
+      select: { exam: { select: { course: { select: { ownerId: true } } } } },
+    });
+    if (!problem) throw new AppError(ErrorCode.NOT_FOUND);
+    if (problem.exam.course.ownerId !== user.sub) throw new AppError(ErrorCode.FORBIDDEN_ROLE);
   }
 }

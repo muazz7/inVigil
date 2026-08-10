@@ -1,11 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
-import {
-  ErrorCode,
-  type ExecutionResult,
-  type Language,
-  type Submission,
-} from '@invigil/protocol';
+import { ErrorCode, type ExecutionResult, type Language, type Submission } from '@invigil/protocol';
 import { AppError } from '../common/app-error';
 import { PrismaService } from '../prisma/prisma.service';
 
@@ -73,10 +68,7 @@ export class SubmissionsService {
       select: { score: true, overrideScore: true },
     });
 
-    const total = finals.reduce(
-      (sum, s) => sum + Number(s.overrideScore ?? s.score),
-      0,
-    );
+    const total = finals.reduce((sum, s) => sum + Number(s.overrideScore ?? s.score), 0);
 
     await this.prisma.examSession.update({
       where: { id: sessionId },

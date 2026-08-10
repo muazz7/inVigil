@@ -26,9 +26,7 @@ export function createRunner(config: RunnerConfig): Runner {
 
     case 'local':
       if (config.nodeEnv !== 'development' && config.nodeEnv !== 'test') {
-        throw new Error(
-          "RUNNER='local' provides no isolation and is rejected outside development",
-        );
+        throw new Error("RUNNER='local' provides no isolation and is rejected outside development");
       }
       return new LocalRunner(config.outputCapBytes);
 
